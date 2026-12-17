@@ -8,7 +8,8 @@ publish = false
 
 [dependencies]
 candidate = { package = "lcms", path = "../../crates/lcms", features = ["little-cms-api"] }
-released = { package = "lcms", version = "=0.1.2" }
+released = { package = "lcms", version = "=0.1.2", features = ["little-cms-api"] }
+before = { package = "lcms", git = "https://github.com/yibiao-h/lcms.git", rev = "796beab461ad7face85ce98bb245f2ba1b9b5780", features = ["little-cms-api"] }
 lcms2 = { version = "=6.3.0", features = ["static"] }
 lcms2-sys = "=4.2.0"
 

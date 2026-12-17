@@ -1,11 +1,12 @@
 //! A single-threaded transform-only comparison. Use the same byte buffers,
-//! profile files, intent and flags for all three engines.
+//! profile files, intent and flags for all four engines.
 #[cfg(target_os = "macos")]
 mod load;
 extern crate candidate as lcms;
 #[allow(dead_code)]
 #[path = "../../../crates/lcms/tests/support/throughput_profiles.rs"]
 mod throughput_profiles;
+use before::api as prior;
 use candidate::api as patched;
 use lcms2::{Flags, Intent, PixelFormat as F, Profile, Transform};
 use released::api as stock;
@@ -29,6 +30,22 @@ fn time(input: &[u8], output: &mut [u8], mut convert: impl FnMut(&[u8], &mut [u8
         black_box(&*output);
     }
     start.elapsed().as_secs_f64() * 1e9 / (PIXELS * LOOPS) as f64
+}
+
+fn distinct_rgb_curves() -> Vec<u8> {
+    use lcms::api::{CiexyY, CiexyYTriple, D65, Profile, ToneCurve};
+
+    let primary = |x, y| CiexyY { x, y, Y: 1.0 };
+    let primaries = CiexyYTriple {
+        Red: primary(0.64, 0.33),
+        Green: primary(0.30, 0.60),
+        Blue: primary(0.15, 0.06),
+    };
+    let [r, g, b] = [1.8, 2.2, 2.6].map(|gamma| ToneCurve::gamma(gamma).unwrap());
+    Profile::rgb(&D65, &primaries, [&r, &g, &b])
+        .unwrap()
+        .save()
+        .unwrap()
 }
 
 fn run(name: &str, from: &[u8], to: &[u8], fi: F, fo: F) {
@@ -62,6 +79,12 @@ fn run(name: &str, from: &[u8], to: &[u8], fi: F, fo: F) {
     let mut expected = vec![0; PIXELS * fo.bytes_per_pixel()];
     let mut result = vec![0; expected.len()];
     let flags = Flags::NO_CACHE | Flags::HIGHRES_PRECALC | Flags::BLACKPOINT_COMPENSATION;
+    let copy = name.ends_with("+A");
+    let flags = if copy {
+        flags | Flags::COPY_ALPHA
+    } else {
+        flags
+    };
     let bits = flags.0;
     let c = Transform::<u8, u8>::new_flags(
         &Profile::new_icc(from).unwrap(),
@@ -88,42 +111,69 @@ fn run(name: &str, from: &[u8], to: &[u8], fi: F, fo: F) {
         }};
     }
     let original = build!(stock);
+    let previous = build!(prior);
     let candidate = build!(patched);
-    let mut a = original.scratch();
-    let mut b = candidate.scratch();
-    // Rotate through all permutations, with three discarded warmup rounds.
-    let orders = [
-        [0, 1, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-        [1, 0, 2],
-        [0, 2, 1],
-    ];
+    let mut stock_scratch = original.scratch();
+    let mut previous_scratch = previous.scratch();
+    let mut candidate_scratch = candidate.scratch();
+    // Each engine appears in each position once per four rounds, and each
+    // ordered pair of neighbors appears once. Retry the whole round on load.
+    let orders = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
+    let (warmups, rounds) = if std::env::var_os("LCMS_BENCH_SMOKE").is_some() {
+        (0, 1)
+    } else {
+        (3, 12)
+    };
     #[cfg(target_os = "macos")]
     let filter = std::env::var_os("LCMS_BENCH_IDLE")
         .map(|_| std::thread::available_parallelism().unwrap().get());
-    for round in 0..15 {
+    for round in 0..warmups + rounds {
         let mut attempts = 0;
         let ns = loop {
             attempts += 1;
             #[cfg(target_os = "macos")]
             let mut sample = filter.map(|_| load::Sample::start());
-            let mut ns = [0.; 3];
+            let mut ns = [0.; 4];
             for index in orders[round % orders.len()] {
                 for (out, &reference) in result.iter_mut().zip(&expected) {
                     *out = !reference;
                 }
-                if fo == F::RGBA_8 {
-                    // COPY_ALPHA is off, so the fourth byte retains its initial value.
-                    for pixel in result.as_chunks_mut::<4>().0 {
-                        pixel[3] = 0;
+                if !copy
+                    && [
+                        F::RGBA_8,
+                        F::RGBA_16,
+                        F::BGRA_8,
+                        F::BGRA_16,
+                        F::ARGB_8,
+                        F::ARGB_16,
+                        F::ABGR_8,
+                        F::ABGR_16,
+                    ]
+                    .contains(&fo)
+                {
+                    // COPY_ALPHA is off, so the extra channel retains its initial value.
+                    let size = fo.bytes_per_pixel();
+                    let b = size / 4;
+                    let offset = if [F::ARGB_8, F::ARGB_16, F::ABGR_8, F::ABGR_16].contains(&fo) {
+                        0
+                    } else {
+                        3 * b
+                    };
+                    for pixel in result.chunks_exact_mut(size) {
+                        pixel[offset..offset + b].fill(0);
                     }
                 }
                 let mut measure = || match index {
                     0 => time(&input, &mut result, |i, o| c.transform_pixels(i, o)),
-                    1 => time(&input, &mut result, |i, o| original.apply(&mut a, i, o)),
-                    2 => time(&input, &mut result, |i, o| candidate.apply(&mut b, i, o)),
+                    1 => time(&input, &mut result, |i, o| {
+                        original.apply(&mut stock_scratch, i, o)
+                    }),
+                    2 => time(&input, &mut result, |i, o| {
+                        previous.apply(&mut previous_scratch, i, o)
+                    }),
+                    3 => time(&input, &mut result, |i, o| {
+                        candidate.apply(&mut candidate_scratch, i, o)
+                    }),
                     _ => unreachable!(),
                 };
                 #[cfg(target_os = "macos")]
@@ -146,7 +196,7 @@ fn run(name: &str, from: &[u8], to: &[u8], fi: F, fo: F) {
             }
             #[cfg(target_os = "macos")]
             if let (Some(cores), Some(s)) = (filter, sample)
-                && round >= 3
+                && round >= warmups
                 && !s.accept(cores)
             {
                 assert!(attempts < 600, "sustained host load during {name}");
@@ -155,20 +205,23 @@ fn run(name: &str, from: &[u8], to: &[u8], fi: F, fo: F) {
             }
             break ns;
         };
-        if round >= 3 {
+        if round >= warmups {
             println!(
-                "{name},{},{:.6},{:.6},{:.6},{attempts}",
-                round - 2,
+                "{name},{},{:.6},{:.6},{:.6},{:.6},{attempts}",
+                round + 1 - warmups,
                 ns[0],
                 ns[1],
-                ns[2]
+                ns[2],
+                ns[3]
             );
         }
     }
 }
 
 fn main() {
-    println!("case,round,c_ns_per_pixel,stock_ns_per_pixel,patched_ns_per_pixel,attempts");
+    println!(
+        "case,round,c_ns_per_pixel,stock_ns_per_pixel,previous_ns_per_pixel,patched_ns_per_pixel,attempts"
+    );
     let gray = include_bytes!("../../../graylcms2.icc");
     let screen = Profile::new_srgb().icc().unwrap();
     // Use the same synthetic three-channel LUT and directions as the parity test.
@@ -202,6 +255,42 @@ fn main() {
     run("Gray16-RGBA8", gray, &screen, F::GRAY_16, F::RGBA_8);
     run("Gray16-RGB16", gray, &screen, F::GRAY_16, F::RGB_16);
     run("CMYK16-Gray16", CMYK, gray, F::CMYK_16, F::GRAY_16);
+    run("BGR8-CMYK16", RGB, CMYK, F::BGR_8, F::CMYK_16);
+    run("BGRA8-CMYK16", RGB, CMYK, F::BGRA_8, F::CMYK_16);
+    run("ARGB8-CMYK16", RGB, CMYK, F::ARGB_8, F::CMYK_16);
+    run("ABGR16-CMY16", RGB, &cmy_out, F::ABGR_16, F::CMY_16);
+    run("RGB8-RGB16", &clut, &screen, F::RGB_8, F::RGB_16);
+    run("RGB8-RGB8", &clut, &screen, F::RGB_8, F::RGB_8);
+    run("RGB8-Gray16", &clut, gray, F::RGB_8, F::GRAY_16);
+    run("RGBA16-ABGR8", &clut, &screen, F::RGBA_16, F::ABGR_8);
+    run("BGRA8-BGRA8", &clut, &screen, F::BGRA_8, F::BGRA_8);
+    run("ABGR8-ARGB16", &clut, &screen, F::ABGR_8, F::ARGB_16);
+    run("BGR16-BGR16", &clut, &screen, F::BGR_16, F::BGR_16);
+    run("CMYK8-BGRA8", CMYK, &screen, F::CMYK_8, F::BGRA_8);
+    run("CMYK16-ARGB8", CMYK, &screen, F::CMYK_16, F::ARGB_8);
+    run("CMYK8-Gray16", CMYK, gray, F::CMYK_8, F::GRAY_16);
+    run("CMYK8-RGB16", CMYK, RGB, F::CMYK_8, F::RGB_16);
+    run("CMYK16-CMYK8", CMYK, CMYK, F::CMYK_16, F::CMYK_8);
+    run("Gray8-CMYK8", gray, CMYK, F::GRAY_8, F::CMYK_8);
+    run("Gray8-RGBA16", gray, &screen, F::GRAY_8, F::RGBA_16);
+    run("Gray16-BGRA8", gray, &screen, F::GRAY_16, F::BGRA_8);
+    run("Gray16-CMYK8", gray, CMYK, F::GRAY_16, F::CMYK_8);
+    let p3 = throughput_profiles::display_p3();
+    run("P3ARGB8-BGRA8", &p3, &screen, F::ARGB_8, F::BGRA_8);
+    run("P3RGB8-RGBA8", &p3, &screen, F::RGB_8, F::RGBA_8);
+    let gamma = distinct_rgb_curves();
+    run("P3RGB8-RGB8", &p3, &screen, F::RGB_8, F::RGB_8);
+    run("P3RGBA8-RGBA8+A", &p3, &screen, F::RGBA_8, F::RGBA_8);
+    run("P3RGBA8-ABGR8+A", &p3, &screen, F::RGBA_8, F::ABGR_8);
+    run("P3RGB8-BGR16", &p3, &screen, F::RGB_8, F::BGR_16);
+    let p3 = throughput_profiles::display_p3();
+    run("P3ARGB8-ABGR16+A", &p3, &screen, F::ARGB_8, F::ABGR_16);
+    run("TRCRGB8-RGB8", &screen, &gamma, F::RGB_8, F::RGB_8);
+    run("TRCABGR8-RGB16", &screen, &gamma, F::ABGR_8, F::RGB_16);
+    run("TRCRGB16-RGB16", &screen, &gamma, F::RGB_16, F::RGB_16);
+    run("TRCBGR16-RGBA8", &screen, &gamma, F::BGR_16, F::RGBA_8);
+    run("RGBA8-ARGB16+A", &clut, &screen, F::RGBA_8, F::ARGB_16);
+    run("ABGR16-BGRA8+A", &clut, &screen, F::ABGR_16, F::BGRA_8);
     let lab = Profile::new_lab4_context(lcms2::GlobalContext::new(), lcms2::CIExyY::d50())
         .unwrap()
         .icc()

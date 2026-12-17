@@ -1,0 +1,14 @@
+[package]
+name = "plan-footprint"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[dependencies]
+lcms = { path = "../../../crates/lcms" }
