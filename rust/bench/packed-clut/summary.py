@@ -31,7 +31,7 @@ def main():
     print("|---|" + "---:|" * 9)
     for case, rows, c, stock, prior, now in transforms(data):
         print(
-            f"| {case.replace('-', ' → ')} | {c:.2f} | {stock:.2f} | {prior:.2f} | {now:.2f} | "
+            f"| {case.replace('-', ' → ')} | {c:.3f} | {stock:.3f} | {prior:.3f} | {now:.3f} | "
             f"{c/now:.2f}× | {stock/now:.2f}× | {prior/now:.2f}× | "
             f"{spread(rows, 'c')} | {spread(rows, 'previous')} |"
         )
