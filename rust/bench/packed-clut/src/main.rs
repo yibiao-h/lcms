@@ -33,12 +33,32 @@ fn time(input: &[u8], output: &mut [u8], mut convert: impl FnMut(&[u8], &mut [u8
 
 fn run(name: &str, from: &[u8], to: &[u8], fi: F, fo: F) {
     let mut seed = 0x61c8_020au32;
-    let input: Vec<u8> = (0..PIXELS * fi.bytes_per_pixel())
-        .map(|_| {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (seed >> 24) as u8
-        })
-        .collect();
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let input: Vec<u8> = match fi {
+        F::Lab_DBL | F::XYZ_DBL => {
+            let mut unit = || f64::from(next()) / f64::from(u32::MAX);
+            let mut buf = Vec::with_capacity(PIXELS * fi.bytes_per_pixel());
+            for _ in 0..PIXELS {
+                let values = if fi == F::Lab_DBL {
+                    [
+                        100.0 * unit(),
+                        255.0 * unit() - 128.0,
+                        255.0 * unit() - 128.0,
+                    ]
+                } else {
+                    [0.9642 * unit(), unit(), 0.8249 * unit()]
+                };
+                buf.extend(values.into_iter().flat_map(f64::to_ne_bytes));
+            }
+            buf
+        }
+        _ => (0..PIXELS * fi.bytes_per_pixel())
+            .map(|_| (next() >> 24) as u8)
+            .collect(),
+    };
     let mut expected = vec![0; PIXELS * fo.bytes_per_pixel()];
     let mut result = vec![0; expected.len()];
     let flags = Flags::NO_CACHE | Flags::HIGHRES_PRECALC | Flags::BLACKPOINT_COMPENSATION;
@@ -152,7 +172,8 @@ fn main() {
     let gray = include_bytes!("../../../graylcms2.icc");
     let screen = Profile::new_srgb().icc().unwrap();
     // Use the same synthetic three-channel LUT and directions as the parity test.
-    let mut cmy_in = throughput_profiles::synthetic_rgb_icc();
+    let clut = throughput_profiles::synthetic_rgb_icc();
+    let mut cmy_in = clut.clone();
     cmy_in[12..16].copy_from_slice(b"prtr");
     cmy_in[16..20].copy_from_slice(b"CMY ");
     let mut cmy_out = cmy_in.clone();
@@ -174,11 +195,24 @@ fn main() {
     run("Gray8-CMY16", gray, &cmy_out, F::GRAY_8, F::CMY_16);
     run("Gray16-CMY16", gray, &cmy_out, F::GRAY_16, F::CMY_16);
     run("CMY16-RGB8", &cmy_in, &screen, F::CMY_16, F::RGB_8);
-    run("RGB16-RGB8", RGB, &screen, F::RGB_16, F::RGB_8);
-    run("RGB16-RGBA8", RGB, &screen, F::RGB_16, F::RGBA_8);
+    run("RGB16-RGB8", &clut, &screen, F::RGB_16, F::RGB_8);
+    run("RGB16-RGBA8", &clut, &screen, F::RGB_16, F::RGBA_8);
     run("Gray8-RGB8", gray, &screen, F::GRAY_8, F::RGB_8);
     run("Gray16-RGB8", gray, &screen, F::GRAY_16, F::RGB_8);
     run("Gray16-RGBA8", gray, &screen, F::GRAY_16, F::RGBA_8);
     run("Gray16-RGB16", gray, &screen, F::GRAY_16, F::RGB_16);
     run("CMYK16-Gray16", CMYK, gray, F::CMYK_16, F::GRAY_16);
+    let lab = Profile::new_lab4_context(lcms2::GlobalContext::new(), lcms2::CIExyY::d50())
+        .unwrap()
+        .icc()
+        .unwrap();
+    let xyz = Profile::new_xyz().icc().unwrap();
+    run("Lab64-CMYK16", &lab, CMYK, F::Lab_DBL, F::CMYK_16);
+    run("XYZ64-CMYK16", &xyz, CMYK, F::XYZ_DBL, F::CMYK_16);
+    run("Lab64-CMY16", &lab, &cmy_out, F::Lab_DBL, F::CMY_16);
+    run("XYZ64-CMY16", &xyz, &cmy_out, F::XYZ_DBL, F::CMY_16);
+    run("Lab64-RGB16", &lab, &screen, F::Lab_DBL, F::RGB_16);
+    run("XYZ64-RGB16", &xyz, &screen, F::XYZ_DBL, F::RGB_16);
+    run("Lab64-Gray16", &lab, gray, F::Lab_DBL, F::GRAY_16);
+    run("XYZ64-Gray16", &xyz, gray, F::XYZ_DBL, F::GRAY_16);
 }
