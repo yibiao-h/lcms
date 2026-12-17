@@ -1,3 +1,6 @@
 [submodule "reference/lcms2"]
 	path = reference/lcms2
 	url = https://github.com/mm2/Little-CMS
+	# The C oracle is only for parity tests. Fetch it explicitly with
+	# git submodule update --init --checkout reference/lcms2
+	update = none
