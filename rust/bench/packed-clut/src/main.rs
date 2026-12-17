@@ -1,5 +1,11 @@
 //! A single-threaded transform-only comparison. Use the same byte buffers,
 //! profile files, intent and flags for all three engines.
+#[cfg(target_os = "macos")]
+mod load;
+extern crate candidate as lcms;
+#[allow(dead_code)]
+#[path = "../../../crates/lcms/tests/support/throughput_profiles.rs"]
+mod throughput_profiles;
 use candidate::api as patched;
 use lcms2::{Flags, Intent, PixelFormat as F, Profile, Transform};
 use released::api as stock;
@@ -74,28 +80,64 @@ fn run(name: &str, from: &[u8], to: &[u8], fi: F, fo: F) {
         [1, 0, 2],
         [0, 2, 1],
     ];
+    #[cfg(target_os = "macos")]
+    let filter = std::env::var_os("LCMS_BENCH_IDLE")
+        .map(|_| std::thread::available_parallelism().unwrap().get());
     for round in 0..15 {
-        let mut ns = [0.; 3];
-        for index in orders[round % orders.len()] {
-            for (out, &reference) in result.iter_mut().zip(&expected) {
-                *out = !reference;
+        let mut attempts = 0;
+        let ns = loop {
+            attempts += 1;
+            #[cfg(target_os = "macos")]
+            let mut sample = filter.map(|_| load::Sample::start());
+            let mut ns = [0.; 3];
+            for index in orders[round % orders.len()] {
+                for (out, &reference) in result.iter_mut().zip(&expected) {
+                    *out = !reference;
+                }
+                if fo == F::RGBA_8 {
+                    // COPY_ALPHA is off, so the fourth byte retains its initial value.
+                    for pixel in result.as_chunks_mut::<4>().0 {
+                        pixel[3] = 0;
+                    }
+                }
+                let mut measure = || match index {
+                    0 => time(&input, &mut result, |i, o| c.transform_pixels(i, o)),
+                    1 => time(&input, &mut result, |i, o| original.apply(&mut a, i, o)),
+                    2 => time(&input, &mut result, |i, o| candidate.apply(&mut b, i, o)),
+                    _ => unreachable!(),
+                };
+                #[cfg(target_os = "macos")]
+                {
+                    ns[index] = match &mut sample {
+                        Some(s) => s.measure(measure),
+                        None => measure(),
+                    };
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    ns[index] = measure();
+                }
+                if let Some(pos) = result.iter().zip(&expected).position(|(o, r)| o != r) {
+                    panic!(
+                        "{name} backend {index} at byte {pos}: {} vs {}",
+                        result[pos], expected[pos]
+                    );
+                }
             }
-            ns[index] = match index {
-                0 => time(&input, &mut result, |i, o| c.transform_pixels(i, o)),
-                1 => time(&input, &mut result, |i, o| original.apply(&mut a, i, o)),
-                2 => time(&input, &mut result, |i, o| candidate.apply(&mut b, i, o)),
-                _ => unreachable!(),
-            };
-            if let Some(pos) = result.iter().zip(&expected).position(|(o, r)| o != r) {
-                panic!(
-                    "{name} backend {index} at byte {pos}: {} vs {}",
-                    result[pos], expected[pos]
-                );
+            #[cfg(target_os = "macos")]
+            if let (Some(cores), Some(s)) = (filter, sample)
+                && round >= 3
+                && !s.accept(cores)
+            {
+                assert!(attempts < 600, "sustained host load during {name}");
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                continue;
             }
-        }
+            break ns;
+        };
         if round >= 3 {
             println!(
-                "{name},{},{:.6},{:.6},{:.6}",
+                "{name},{},{:.6},{:.6},{:.6},{attempts}",
                 round - 2,
                 ns[0],
                 ns[1],
@@ -106,7 +148,15 @@ fn run(name: &str, from: &[u8], to: &[u8], fi: F, fo: F) {
 }
 
 fn main() {
-    println!("case,round,c_ns_per_pixel,stock_ns_per_pixel,patched_ns_per_pixel");
+    println!("case,round,c_ns_per_pixel,stock_ns_per_pixel,patched_ns_per_pixel,attempts");
+    let gray = include_bytes!("../../../graylcms2.icc");
+    let screen = Profile::new_srgb().icc().unwrap();
+    // Use the same synthetic three-channel LUT and directions as the parity test.
+    let mut cmy_in = throughput_profiles::synthetic_rgb_icc();
+    cmy_in[12..16].copy_from_slice(b"prtr");
+    cmy_in[16..20].copy_from_slice(b"CMY ");
+    let mut cmy_out = cmy_in.clone();
+    cmy_out[132..136].copy_from_slice(b"B2A0");
     run("RGB8-CMYK16", RGB, CMYK, F::RGB_8, F::CMYK_16);
     run("RGBA8-CMYK16", RGB, CMYK, F::RGBA_8, F::CMYK_16);
     run("CMYK8-CMYK16", CMYK, CMYK, F::CMYK_8, F::CMYK_16);
@@ -114,4 +164,21 @@ fn main() {
     run("CMYK16-CMYK16", CMYK, CMYK, F::CMYK_16, F::CMYK_16);
     run("CMYK16-RGB8", CMYK, RGB, F::CMYK_16, F::RGB_8);
     run("CMYK8-RGB8", CMYK, RGB, F::CMYK_8, F::RGB_8);
+    run("Gray8-CMYK16", gray, CMYK, F::GRAY_8, F::CMYK_16);
+    run("Gray16-CMYK16", gray, CMYK, F::GRAY_16, F::CMYK_16);
+    run("RGB8-CMY16", RGB, &cmy_out, F::RGB_8, F::CMY_16);
+    run("RGBA8-CMY16", RGB, &cmy_out, F::RGBA_8, F::CMY_16);
+    run("RGB16-CMY16", RGB, &cmy_out, F::RGB_16, F::CMY_16);
+    run("CMYK8-CMY16", CMYK, &cmy_out, F::CMYK_8, F::CMY_16);
+    run("CMYK16-CMY16", CMYK, &cmy_out, F::CMYK_16, F::CMY_16);
+    run("Gray8-CMY16", gray, &cmy_out, F::GRAY_8, F::CMY_16);
+    run("Gray16-CMY16", gray, &cmy_out, F::GRAY_16, F::CMY_16);
+    run("CMY16-RGB8", &cmy_in, &screen, F::CMY_16, F::RGB_8);
+    run("RGB16-RGB8", RGB, &screen, F::RGB_16, F::RGB_8);
+    run("RGB16-RGBA8", RGB, &screen, F::RGB_16, F::RGBA_8);
+    run("Gray8-RGB8", gray, &screen, F::GRAY_8, F::RGB_8);
+    run("Gray16-RGB8", gray, &screen, F::GRAY_16, F::RGB_8);
+    run("Gray16-RGBA8", gray, &screen, F::GRAY_16, F::RGBA_8);
+    run("Gray16-RGB16", gray, &screen, F::GRAY_16, F::RGB_16);
+    run("CMYK16-Gray16", CMYK, gray, F::CMYK_16, F::GRAY_16);
 }
