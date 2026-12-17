@@ -1,0 +1,13 @@
+[package]
+name = "gray8-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+candidate = { package = "lcms", path = "../../crates/lcms" }
+released = { package = "lcms", version = "=0.1.2" }
+lcms2 = { version = "=6.3.0", features = ["static"] }
+lcms2-sys = "=4.2.0"
