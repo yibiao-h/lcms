@@ -159,6 +159,92 @@ fn distinct_rgb_curves() -> Vec<u8> {
 }
 
 #[test]
+fn direct_rgb16_tracks_unresampled_c_with_alpha_and_padding() {
+    use lcms::api::{Intent, Plan, PlanOptions, Profile};
+    let p3 = throughput_profiles::display_p3();
+    let rgb = Profile::srgb().save().unwrap();
+    let distinct = distinct_rgb_curves();
+    const WIDTH: usize = 65537;
+    const STRIDE: usize = WIDTH * 4 + 5;
+    let mut input = vec![0x7878u16; STRIDE * PACKED_ROWS];
+    for (row, words) in input.as_chunks_mut::<STRIDE>().0.iter_mut().enumerate() {
+        for (i, px) in words[..WIDTH * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let x = i as u16;
+            *px = match row {
+                0 => [!x, x, x, x],
+                1 => [x, x.wrapping_mul(1777), x.rotate_left(7), x],
+                _ => [x ^ 0xaaaa, x / 32, (x >> 4) & 255, x & 1023],
+            };
+        }
+    }
+    for (src, dst) in [(&p3, &rgb), (&rgb, &p3), (&p3, &distinct), (&distinct, &p3)] {
+        let fi = Format::ABGR_16;
+        let fo = Format::RGBA_16;
+        let flags = flags::COPY_ALPHA | flags::NO_CACHE | flags::HIGH_RES_PRECALC;
+        let mut expected = vec![0xabab_u16; STRIDE * PACKED_ROWS];
+        let mut actual = expected.clone();
+        unsafe {
+            let s = c::cmsOpenProfileFromMem(src.as_ptr().cast(), src.len() as u32);
+            let d = c::cmsOpenProfileFromMem(dst.as_ptr().cast(), dst.len() as u32);
+            assert!(!s.is_null() && !d.is_null());
+            let t =
+                c::cmsCreateTransform(s, fi.code(), d, fo.code(), 1, flags | flags::NO_OPTIMIZE);
+            assert!(!t.is_null());
+            c::cmsDoTransformLineStride(
+                t,
+                input.as_ptr().cast(),
+                expected.as_mut_ptr().cast(),
+                WIDTH as u32,
+                PACKED_ROWS as u32,
+                (2 * STRIDE) as u32,
+                (2 * STRIDE) as u32,
+                0,
+                0,
+            );
+            c::cmsDeleteTransform(t);
+            c::cmsCloseProfile(s);
+            c::cmsCloseProfile(d);
+        }
+        let plan = Plan::with_options(
+            &Profile::open(src).unwrap(),
+            &Profile::open(dst).unwrap(),
+            fi,
+            fo,
+            &PlanOptions::new()
+                .intent(Intent::RelativeColorimetric)
+                .flags(flags)
+                .direct_rgb16(true),
+        )
+        .unwrap();
+        plan.apply_strided(
+            &mut plan.scratch(),
+            bytemuck::cast_slice(&input),
+            2 * STRIDE,
+            bytemuck::cast_slice_mut(&mut actual),
+            2 * STRIDE,
+            WIDTH,
+            PACKED_ROWS,
+        );
+        let mut error = 0usize;
+        for (i, (&ours, &reference)) in actual.iter().zip(&expected).enumerate() {
+            let delta = ours.abs_diff(reference);
+            if i % STRIDE >= WIDTH * 4 || i % STRIDE % 4 == 3 {
+                assert_eq!(delta, 0, "alpha or padding at {i}");
+            } else {
+                assert!(delta <= 1, "word {i}: got {ours}, expected {reference}");
+                error += usize::from(delta);
+            }
+        }
+        assert!(error * 20 < WIDTH * PACKED_ROWS * 3, "{error} codes");
+    }
+}
+
+#[test]
 fn sampled_float_matrix_shapers_preserve_alpha_and_extended_input() {
     use lcms::api::{BehaviorMode, Format, Intent, Plan, PlanOptions, Profile, flags};
 
@@ -1163,6 +1249,36 @@ fn packed_matrix_shaper8_cross_format_and_alpha_match_c() {
 }
 
 #[test]
+fn packed_matrix_shaper8_short_rows_and_tails_match_c() {
+    let p3 = throughput_profiles::display_p3();
+    let rgb = distinct_rgb_curves();
+    for width in [1, 2, 3, 7, 32, 33] {
+        let mut input = Vec::new();
+        for row in 0..PACKED_ROWS {
+            for i in 0..width {
+                let x = (i * 101 + row * 47) as u8;
+                input.extend([
+                    u16::from_ne_bytes([x ^ 0x5a, 255 - x]),
+                    u16::from_ne_bytes([x, x.rotate_left(3)]),
+                ]);
+            }
+            input.extend([0x5555; 4]);
+        }
+        for output in [Format::RGBA_8, Format::ARGB_8, Format::BGRA_16] {
+            check_packed_pair(
+                &p3,
+                Format::ABGR_8,
+                &rgb,
+                output,
+                &input,
+                0x6565,
+                flags::COPY_ALPHA,
+            );
+        }
+    }
+}
+
+#[test]
 fn packed_per_channel_curves_match_c() {
     let srgb = lcms::api::Profile::srgb().save().unwrap();
     check_layouts(&srgb, RGB_LAYOUTS, &distinct_rgb_curves(), RGB_LAYOUTS, 0);
@@ -1275,14 +1391,20 @@ fn packed_gray16_matches_c_for_every_code() {
     let rgb = lcms::api::Profile::srgb().save().unwrap();
     let cmyk = include_bytes!("../../../lcms2cmyk.icc");
     let mut input = Vec::new();
+    // Exercise the expanded table on a large call, including non-monotone
+    // accesses and untouched row padding.
     for _ in 0..PACKED_ROWS {
-        for code in 0..=u16::MAX {
-            input.extend(code.to_ne_bytes());
+        for step in [1, 31337, 65535] {
+            for code in 0..=u16::MAX {
+                input.extend(code.wrapping_mul(step).to_ne_bytes());
+            }
         }
         input.extend([0xa7; 4]);
     }
     for cache in [0, flags::NO_CACHE] {
         for (dst, format) in [
+            (&rgb[..], Format::BGR_8),
+            (&rgb[..], Format::ARGB_8),
             (&rgb[..], Format::RGBA_8),
             (&rgb[..], Format::RGB_16),
             (&rgb[..], Format::ABGR_16),
