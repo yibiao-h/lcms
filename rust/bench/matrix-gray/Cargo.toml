@@ -1,0 +1,23 @@
+[package]
+name = "matrix-gray-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+long-samples = []
+compare-mox = ["dep:moxcms", "dep:bytemuck"]
+
+[dependencies]
+moxcms = { version = "=0.9.3", optional = true }
+bytemuck = { version = "=1.25.2", optional = true }
+candidate = { package = "lcms", git = "https://github.com/yibiao-h/lcms.git", rev = "4b8d807a6044f347508664f1eb540a28d9d44833", features = ["little-cms-api"] }
+released = { package = "lcms", version = "=0.1.2", features = ["little-cms-api"] }
+before = { package = "lcms", git = "https://github.com/yibiao-h/lcms.git", rev = "c2bb997b053a689d78f8707fa237b118ce0b3a57", features = ["little-cms-api"] }
+lcms2 = { version = "=6.3.0", features = ["static"] }
+lcms2-sys = "=4.2.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
